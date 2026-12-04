@@ -238,11 +238,7 @@ locals {
     keyRenewPeriod       = "APP_KEY_RENEW_PERIOD"
   }
 
-  public_url = (
-    var.control_plane_config.public_url != "" ? trimsuffix(var.control_plane_config.public_url, "/") :
-    var.domain_config.enabled ? "https://${var.domain_config.domain_name}" :
-    try(aws_apigatewayv2_api.this[0].api_endpoint, "")
-  )
+  public_url = var.control_plane_config.public_url != "" ? trimsuffix(var.control_plane_config.public_url, "/") : local.api_url
 
   # the env's own settings come last, so they replace the shared ones
   app_environment = merge(
@@ -577,10 +573,205 @@ data "aws_iam_policy_document" "this" {
 
 # ============================================================= api gateway ===
 
-# the app has no base path, so every path must reach it unchanged
+# a rest api, since only its tls policies offer post-quantum key exchange; the
+# app has no base path, so every path must reach it unchanged
+
+locals {
+  api_routes = ["$default"]
+
+  # from the function's name: its environment holds the api's url, so the api
+  # cannot refer to the function
+  lambda_function_arn = "arn:${local.aws_partition}:lambda:${local.aws_region_name}:${local.aws_account_id}:function:${module.this.id}"
+  lambda_invoke_arn   = "arn:${local.aws_partition}:apigateway:${local.aws_region_name}:lambda:path/2015-03-31/functions/${local.lambda_function_arn}/invocations"
+
+  api_operations = flatten([
+    for route in local.api_routes : route == "$default" ? [
+      { method = "ANY", path = "/" },
+      { method = "ANY", path = "/{proxy+}" },
+    ] : [{ method = split(" ", route)[0], path = split(" ", route)[1] }]
+  ])
+
+  api_body = jsonencode({
+    openapi = "3.0.1"
+    info    = { title = module.this.id, version = "1.0" }
+    paths = {
+      for path in distinct(local.api_operations[*].path) : path => {
+        for op in local.api_operations : (op.method == "ANY" ? "x-amazon-apigateway-any-method" : lower(op.method)) => merge(
+          length(regexall("\\{[^}]+\\}", path)) > 0 ? {
+            parameters = [
+              for name in regexall("\\{([^}+]+)\\+?\\}", path) : { name = name[0], in = "path", required = true, schema = { type = "string" } }
+            ]
+          } : {},
+          {
+            "x-amazon-apigateway-integration" = {
+              type                 = "aws_proxy"
+              httpMethod           = "POST"
+              uri                  = local.lambda_invoke_arn
+              payloadFormatVersion = "1.0"
+            }
+          },
+        ) if op.path == path
+      }
+    }
+  })
+
+  # enhanced policies alone take an access mode
+  api_security_policy      = var.api_gateway_config.security_policy
+  api_endpoint_access_mode = startswith(local.api_security_policy, "SecurityPolicy_") ? var.api_gateway_config.endpoint_access_mode : null
+
+  api_url = local.domain_enabled ? "https://${var.domain_config.domain_name}" : try(aws_api_gateway_stage.this[0].invoke_url, "")
+}
+
+resource "aws_api_gateway_rest_api" "this" {
+  count = local.enabled ? 1 : 0
+
+  name                         = module.this.id
+  description                  = "k8s-sealed-secrets-sealer control plane"
+  body                         = local.api_body
+  binary_media_types           = ["*/*"]
+  disable_execute_api_endpoint = local.domain_enabled
+  security_policy              = local.api_security_policy
+  endpoint_access_mode         = local.api_endpoint_access_mode
+
+  endpoint_configuration {
+    types = ["REGIONAL"]
+  }
+
+  tags = module.this.tags
+}
+
+resource "aws_api_gateway_deployment" "this" {
+  count = local.enabled ? 1 : 0
+
+  rest_api_id = aws_api_gateway_rest_api.this[0].id
+
+  triggers = {
+    redeployment = sha1(local.api_body)
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# the region's api gateway account needs a cloudwatch logs role for access logs
+resource "aws_api_gateway_stage" "this" {
+  count = local.enabled ? 1 : 0
+
+  rest_api_id   = aws_api_gateway_rest_api.this[0].id
+  deployment_id = aws_api_gateway_deployment.this[0].id
+  stage_name    = "default"
+
+  access_log_settings {
+    destination_arn = aws_cloudwatch_log_group.api_gateway[0].arn
+    format = jsonencode({
+      requestId         = "$context.requestId"
+      ip                = "$context.identity.sourceIp"
+      requestTime       = "$context.requestTime"
+      httpMethod        = "$context.httpMethod"
+      path              = "$context.path"
+      routeKey          = "$context.resourcePath"
+      status            = "$context.status"
+      protocol          = "$context.protocol"
+      userAgent         = "$context.identity.userAgent"
+      responseLength    = "$context.responseLength"
+      integrationStatus = "$context.integration.status"
+      integrationError  = "$context.integration.error"
+      integrationTime   = "$context.integration.latency"
+    })
+  }
+
+  tags = module.this.tags
+}
+
+resource "aws_api_gateway_method_settings" "this" {
+  count = local.enabled ? 1 : 0
+
+  rest_api_id = aws_api_gateway_rest_api.this[0].id
+  stage_name  = aws_api_gateway_stage.this[0].stage_name
+  method_path = "*/*"
+
+  settings {
+    throttling_burst_limit = var.api_gateway_config.throttling_burst_limit
+    throttling_rate_limit  = var.api_gateway_config.throttling_rate_limit
+    metrics_enabled        = false
+    logging_level          = "OFF"
+  }
+}
+
+resource "aws_cloudwatch_log_group" "api_gateway" {
+  count = local.enabled ? 1 : 0
+
+  name              = "/aws/apigateway/${module.this.id}"
+  retention_in_days = var.lambda_log_retention_days
+
+  tags = module.this.tags
+}
+
+resource "aws_lambda_permission" "rest_api" {
+  count = local.enabled ? 1 : 0
+
+  statement_id  = "AllowExecutionFromRESTAPI"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.this[0].function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.this[0].execution_arn}/*"
+}
+
+# ----------------------------------------------------------- custom domain ---
+
+locals {
+  domain_enabled = local.enabled && var.domain_config.enabled
+}
+
+resource "aws_api_gateway_domain_name" "this" {
+  count = local.domain_enabled ? 1 : 0
+
+  domain_name              = var.domain_config.domain_name
+  regional_certificate_arn = var.domain_config.certificate_arn
+  security_policy          = local.api_security_policy
+  endpoint_access_mode     = local.api_endpoint_access_mode
+
+  endpoint_configuration {
+    types = ["REGIONAL"]
+  }
+
+  tags = module.this.tags
+}
+
+resource "aws_api_gateway_base_path_mapping" "this" {
+  count = local.domain_enabled ? 1 : 0
+
+  api_id      = aws_api_gateway_rest_api.this[0].id
+  domain_name = aws_api_gateway_domain_name.this[0].domain_name
+  stage_name  = aws_api_gateway_stage.this[0].stage_name
+}
+
+resource "aws_route53_record" "this" {
+  count = local.domain_enabled && var.domain_config.route53_zone_id != "" ? 1 : 0
+
+  name    = var.domain_config.domain_name
+  zone_id = var.domain_config.route53_zone_id
+  type    = "A"
+
+  alias {
+    name                   = aws_api_gateway_domain_name.this[0].regional_domain_name
+    zone_id                = aws_api_gateway_domain_name.this[0].regional_zone_id
+    evaluate_target_health = false
+  }
+}
+
+# ---------------------------------------------------------------- http api ---
+
+# the previous http api, without its domain, kept only while callers move to
+# the rest api's url
+
+locals {
+  http_api_enabled = local.enabled && var.http_api_enabled
+}
 
 resource "aws_apigatewayv2_api" "this" {
-  count = local.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   name          = module.this.id
   description   = "k8s-sealed-secrets-sealer control plane"
@@ -590,7 +781,7 @@ resource "aws_apigatewayv2_api" "this" {
 }
 
 resource "aws_apigatewayv2_stage" "this" {
-  count = local.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   name        = "$default"
   api_id      = aws_apigatewayv2_api.this[0].id
@@ -622,17 +813,8 @@ resource "aws_apigatewayv2_stage" "this" {
   tags = module.this.tags
 }
 
-resource "aws_cloudwatch_log_group" "api_gateway" {
-  count = local.enabled ? 1 : 0
-
-  name              = "/aws/apigateway/${module.this.id}"
-  retention_in_days = var.lambda_log_retention_days
-
-  tags = module.this.tags
-}
-
 resource "aws_apigatewayv2_route" "default" {
-  count = local.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id    = aws_apigatewayv2_api.this[0].id
   route_key = "$default"
@@ -641,7 +823,7 @@ resource "aws_apigatewayv2_route" "default" {
 
 # the most an http api allows; agents' command polls end within 25s
 resource "aws_apigatewayv2_integration" "this" {
-  count = local.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id                 = aws_apigatewayv2_api.this[0].id
   integration_type       = "AWS_PROXY"
@@ -651,55 +833,13 @@ resource "aws_apigatewayv2_integration" "this" {
 }
 
 resource "aws_lambda_permission" "api_gateway" {
-  count = local.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   statement_id  = "AllowExecutionFromAPIGateway"
   action        = "lambda:InvokeFunction"
   function_name = aws_lambda_function.this[0].function_name
   principal     = "apigateway.amazonaws.com"
   source_arn    = "${aws_apigatewayv2_api.this[0].execution_arn}/*/*"
-}
-
-# ----------------------------------------------------------- custom domain ---
-
-locals {
-  domain_enabled = local.enabled && var.domain_config.enabled
-}
-
-resource "aws_apigatewayv2_domain_name" "this" {
-  count = local.domain_enabled ? 1 : 0
-
-  domain_name = var.domain_config.domain_name
-
-  domain_name_configuration {
-    certificate_arn = var.domain_config.certificate_arn
-    endpoint_type   = "REGIONAL"
-    security_policy = "TLS_1_2"
-  }
-
-  tags = module.this.tags
-}
-
-resource "aws_apigatewayv2_api_mapping" "this" {
-  count = local.domain_enabled ? 1 : 0
-
-  api_id      = aws_apigatewayv2_api.this[0].id
-  domain_name = aws_apigatewayv2_domain_name.this[0].id
-  stage       = aws_apigatewayv2_stage.this[0].id
-}
-
-resource "aws_route53_record" "this" {
-  count = local.domain_enabled && var.domain_config.route53_zone_id != "" ? 1 : 0
-
-  name    = var.domain_config.domain_name
-  zone_id = var.domain_config.route53_zone_id
-  type    = "A"
-
-  alias {
-    name                   = aws_apigatewayv2_domain_name.this[0].domain_name_configuration[0].target_domain_name
-    zone_id                = aws_apigatewayv2_domain_name.this[0].domain_name_configuration[0].hosted_zone_id
-    evaluate_target_health = false
-  }
 }
 
 # =============================================================== scheduler ===
