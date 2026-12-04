@@ -45,10 +45,27 @@ mock_provider "aws" {
       arn = "arn:aws:logs:us-east-2:111111111111:log-group:mock"
     }
   }
+  mock_resource "aws_api_gateway_rest_api" {
+    defaults = {
+      id            = "abc123"
+      execution_arn = "arn:aws:execute-api:us-east-2:111111111111:abc123"
+    }
+  }
+  mock_resource "aws_api_gateway_stage" {
+    defaults = {
+      invoke_url = "https://abc123.execute-api.us-east-2.amazonaws.com/default"
+    }
+  }
+  mock_resource "aws_api_gateway_domain_name" {
+    defaults = {
+      regional_domain_name = "d-abc123.execute-api.us-east-2.amazonaws.com"
+      regional_zone_id     = "ZOJJZC49E0EPZ"
+    }
+  }
   mock_resource "aws_apigatewayv2_api" {
     defaults = {
-      api_endpoint  = "https://abc123.execute-api.us-east-2.amazonaws.com"
-      execution_arn = "arn:aws:execute-api:us-east-2:111111111111:abc123"
+      api_endpoint  = "https://def456.execute-api.us-east-2.amazonaws.com"
+      execution_arn = "arn:aws:execute-api:us-east-2:111111111111:def456"
     }
   }
   mock_resource "aws_lambda_function" {
@@ -720,6 +737,28 @@ run "rejects_ssm_key_in_other_region" {
   }
 
   expect_failures = [aws_lambda_function.this]
+}
+
+# ============================================================= api gateway ===
+
+run "rejects_security_policy" {
+  command = plan
+
+  variables {
+    api_gateway_config = { security_policy = "TLS13" }
+  }
+
+  expect_failures = [var.api_gateway_config]
+}
+
+run "rejects_endpoint_access_mode" {
+  command = plan
+
+  variables {
+    api_gateway_config = { endpoint_access_mode = "basic" }
+  }
+
+  expect_failures = [var.api_gateway_config]
 }
 
 # ----------------------------------------------------------- custom domain ---
