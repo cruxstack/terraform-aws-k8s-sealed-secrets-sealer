@@ -2,8 +2,8 @@
 
 Terraform module that deploys the control plane of
 [k8s-sealed-secrets-sealer](https://github.com/cruxstack/k8s-sealed-secrets-sealer)
-to AWS Lambda, behind an API Gateway HTTP API, with a DynamoDB table per env
-and an EventBridge Scheduler tick.
+to AWS Lambda, behind an API Gateway REST API whose TLS offers post-quantum
+key exchange, with a DynamoDB table per env and an EventBridge Scheduler tick.
 
 Agents, and the control plane in a container, are deployed with the app's
 Helm charts. Each env's KMS transit and escrow keys belong in the env's own
@@ -24,6 +24,9 @@ account.
 - **Least privilege** - The function's role holds only the DynamoDB, KMS,
   SSM, and logs actions the app uses
 - **Ticks** - An EventBridge Scheduler schedule runs reseal schedules
+- **Post-quantum TLS** - The API and its custom domain use
+  `SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09`: TLS 1.3 and 1.2 with forward
+  secrecy, and hybrid X25519MLKEM768 key exchange with clients that offer it
 - **Custom domain** - Optional, with its Route 53 record
 
 ## Requirements
@@ -40,6 +43,12 @@ The module fetches the release with the
 provider, which needs a BuildKit endpoint where Terraform runs (Docker
 Desktop, OrbStack, Colima, `BUILDKIT_HOST`, or an embedded rootless
 `buildkitd` on Linux) and HTTPS to github.com. The tests need Terraform 1.11.
+
+The API's access logs need the region's API Gateway account to have a
+CloudWatch Logs role (`aws_api_gateway_account`); without it, its stage cannot
+be created. The module leaves that role alone, since every REST API in the
+account and region shares it. See
+[Permissions for CloudWatch logging](https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-logging.html#set-up-access-logging-permissions).
 
 ## Usage
 
@@ -92,6 +101,22 @@ Each env has its own registry, table, transit key, and agents either way.
 
 Going from one env to several makes agents log in again once. Agents must be
 v0.6.0 or later, with `env` set, before a second env is added.
+
+### URL and TLS
+
+With `domain_config`, the API answers only at the domain: its execute-api
+endpoint is off. Without a domain, the URL is the stage's invoke URL,
+`https://<id>.execute-api.<region>.amazonaws.com/default`. Agents work there,
+but the web UI must be at the root of its URL, so give people a domain, or a
+proxy in front (see [CloudFront in Front](#cloudfront-in-front)).
+
+The API and its domain use `api_gateway_config.security_policy`,
+`SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09` by default, with
+`endpoint_access_mode` `BASIC`. Agents built with Go 1.24 or later and current
+browsers then agree on post-quantum key exchange; older clients still connect
+with TLS 1.2 or 1.3 and forward secrecy. `STRICT` access mode also rejects
+requests whose TLS server name does not match the host they ask for. See
+[security policies](https://docs.aws.amazon.com/apigateway/latest/developerguide/apigateway-security-policies.html).
 
 ### GitHub App
 
@@ -272,7 +297,8 @@ tokens are new, so people and agents sign in again.
 
 A proxy in front must pass cookies and the `Sec-Fetch-Site` or
 `X-Requested-With` header, and cache nothing under `/api` or `/agent`. Set
-`control_plane_config.public_url` to its URL.
+`control_plane_config.public_url` to its URL. Without a custom domain, its
+origin is the API's execute-api host, with the origin path `/default`.
 
 ## Inputs
 
@@ -281,28 +307,29 @@ other optional variables (e.g., `name`, `tags`, etc.) provided by the
 `cloudposse/label/null` module. Please refer to its [documentation](https://registry.terraform.io/modules/cloudposse/label/null/latest)
 for more details on these variables.
 
-| Name                           | Description                                                                                                  | Type           | Default                                 | Required |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------ | -------------- | --------------------------------------- | -------- |
-| `envs`                         | envs to serve, by name; see [below](#envs)                                                                   | `map(object)`  | n/a                                     | yes      |
-| `github_app_config`            | `org`, and the App's credentials or none; see [GitHub App](#github-app) (sensitive)                          | `object`       | n/a                                     | yes      |
-| `control_plane_config`         | settings every env shares; see [below](#shared-settings)                                                     | `object`       | `{}`                                    | no       |
-| `dynamodb_config`              | `kms_key_arn` (default: a new key), `deletion_protection_enabled`                                            | `object`       | `{}`                                    | no       |
-| `session_keys_config`          | `agent_session_key`, `user_session_key`; generated when empty                                                | `object`       | `{}`                                    | no       |
-| `admin_token_config`           | `enabled`, `token`, `env_tokens`; generated when empty                                                       | `object`       | `{}`                                    | no       |
-| `ssm_config`                   | `parameter_prefix` (default `/<id>/`), `kms_key_arn`                                                         | `object`       | `{}`                                    | no       |
-| `ssm_parameter_arns`           | other parameter ARNs the function may read                                                                   | `list(string)` | `[]`                                    | no       |
-| `app_version`                  | release to deploy                                                                                            | `string`       | `"v0.11.0"`                             | no       |
-| `app_repo`                     | repository of the release, for forks                                                                         | `string`       | `"cruxstack/k8s-sealed-secrets-sealer"` | no       |
-| `app_force_rebuild_id`         | change to download the release again                                                                         | `string`       | `""`                                    | no       |
-| `log_level`                    | `debug`, `info`, `warn`, or `error`                                                                          | `string`       | `"info"`                                | no       |
-| `log_format`                   | `json` or `text`                                                                                             | `string`       | `"json"`                                | no       |
-| `lambda_config`                | `memory_size` (256), `timeout` (60, at least 35), `architecture` (`arm64`), `reserved_concurrent_executions` | `object`       | `{}`                                    | no       |
-| `lambda_log_retention_days`    | days to keep the function's and API's logs                                                                   | `number`       | `30`                                    | no       |
-| `lambda_environment_variables` | more environment variables; they override the module's                                                       | `map(string)`  | `{}`                                    | no       |
-| `vpc_config`                   | `subnet_ids`, `security_group_ids`                                                                           | `object`       | `null`                                  | no       |
-| `api_gateway_config`           | `throttling_burst_limit` (100), `throttling_rate_limit` (50)                                                 | `object`       | `{}`                                    | no       |
-| `domain_config`                | `enabled`, `domain_name`, `certificate_arn`, `route53_zone_id`                                               | `object`       | `{}`                                    | no       |
-| `tick_config`                  | `enabled` (`true`), `schedule_expression` (`rate(1 minute)` to `rate(10 minutes)`)                           | `object`       | `{}`                                    | no       |
+| Name                           | Description                                                                                                       | Type           | Default                                 | Required |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------- | -------------- | --------------------------------------- | -------- |
+| `envs`                         | envs to serve, by name; see [below](#envs)                                                                        | `map(object)`  | n/a                                     | yes      |
+| `github_app_config`            | `org`, and the App's credentials or none; see [GitHub App](#github-app) (sensitive)                               | `object`       | n/a                                     | yes      |
+| `control_plane_config`         | settings every env shares; see [below](#shared-settings)                                                          | `object`       | `{}`                                    | no       |
+| `dynamodb_config`              | `kms_key_arn` (default: a new key), `deletion_protection_enabled`                                                 | `object`       | `{}`                                    | no       |
+| `session_keys_config`          | `agent_session_key`, `user_session_key`; generated when empty                                                     | `object`       | `{}`                                    | no       |
+| `admin_token_config`           | `enabled`, `token`, `env_tokens`; generated when empty                                                            | `object`       | `{}`                                    | no       |
+| `ssm_config`                   | `parameter_prefix` (default `/<id>/`), `kms_key_arn`                                                              | `object`       | `{}`                                    | no       |
+| `ssm_parameter_arns`           | other parameter ARNs the function may read                                                                        | `list(string)` | `[]`                                    | no       |
+| `app_version`                  | release to deploy                                                                                                 | `string`       | `"v0.21.0"`                             | no       |
+| `app_repo`                     | repository of the release, for forks                                                                              | `string`       | `"cruxstack/k8s-sealed-secrets-sealer"` | no       |
+| `app_force_rebuild_id`         | change to download the release again                                                                              | `string`       | `""`                                    | no       |
+| `log_level`                    | `debug`, `info`, `warn`, or `error`                                                                               | `string`       | `"info"`                                | no       |
+| `log_format`                   | `json` or `text`                                                                                                  | `string`       | `"json"`                                | no       |
+| `lambda_config`                | `memory_size` (256), `timeout` (60, at least 35), `architecture` (`arm64`), `reserved_concurrent_executions`      | `object`       | `{}`                                    | no       |
+| `lambda_log_retention_days`    | days to keep the function's and API's logs                                                                        | `number`       | `30`                                    | no       |
+| `lambda_environment_variables` | more environment variables; they override the module's                                                            | `map(string)`  | `{}`                                    | no       |
+| `vpc_config`                   | `subnet_ids`, `security_group_ids`                                                                                | `object`       | `null`                                  | no       |
+| `api_gateway_config`           | `throttling_burst_limit` (100), `throttling_rate_limit` (50), `security_policy`, `endpoint_access_mode` (`BASIC`) | `object`       | `{}`                                    | no       |
+| `http_api_enabled`             | keep the earlier versions' HTTP API, without its domain, while callers move                                       | `bool`         | `false`                                 | no       |
+| `domain_config`                | `enabled`, `domain_name`, `certificate_arn`, `route53_zone_id`                                                    | `object`       | `{}`                                    | no       |
+| `tick_config`                  | `enabled` (`true`), `schedule_expression` (`rate(1 minute)` to `rate(10 minutes)`)                                | `object`       | `{}`                                    | no       |
 
 ### Envs
 
@@ -333,26 +360,27 @@ the public URL), `aws_sts_hosts`, and defaults for the env settings above.
 
 ## Outputs
 
-| Name                        | Description                                              |
-| --------------------------- | -------------------------------------------------------- |
-| `dynamodb_tables`           | each env's table name and ARN                            |
-| `dynamodb_kms_key_arn`      | ARN of the key of the tables the module creates          |
-| `ssm_parameter_arns`        | ARNs of the module's parameters, by name                 |
-| `github_app_parameter_arn`  | parameter the setup page writes the App to               |
-| `admin_token`               | shared admin token (sensitive)                           |
-| `env_admin_tokens`          | envs' own admin tokens (sensitive)                       |
-| `lambda_function_name`      | name of the Lambda function                              |
-| `lambda_function_arn`       | ARN of the Lambda function                               |
-| `lambda_log_group_name`     | name of the function's log group                         |
-| `lambda_role_arn`           | ARN of the function's role, for the transit key policies |
-| `lambda_role_name`          | name of the function's role                              |
-| `api_gateway_id`            | ID of the HTTP API                                       |
-| `api_gateway_endpoint`      | default endpoint of the HTTP API                         |
-| `url`                       | public URL, for people and the agents                    |
-| `agent_audience`            | audience the agents' `identity.audience` must equal      |
-| `oauth_callback_url`        | callback URL for the GitHub App                          |
-| `api_gateway_domain_target` | alias target of the custom domain's DNS record           |
-| `scheduler_schedule_arn`    | ARN of the tick schedule                                 |
+| Name                        | Description                                                  |
+| --------------------------- | ------------------------------------------------------------ |
+| `dynamodb_tables`           | each env's table name and ARN                                |
+| `dynamodb_kms_key_arn`      | ARN of the key of the tables the module creates              |
+| `ssm_parameter_arns`        | ARNs of the module's parameters, by name                     |
+| `github_app_parameter_arn`  | parameter the setup page writes the App to                   |
+| `admin_token`               | shared admin token (sensitive)                               |
+| `env_admin_tokens`          | envs' own admin tokens (sensitive)                           |
+| `lambda_function_name`      | name of the Lambda function                                  |
+| `lambda_function_arn`       | ARN of the Lambda function                                   |
+| `lambda_log_group_name`     | name of the function's log group                             |
+| `lambda_role_arn`           | ARN of the function's role, for the transit key policies     |
+| `lambda_role_name`          | name of the function's role                                  |
+| `api_gateway_id`            | ID of the REST API                                           |
+| `api_gateway_endpoint`      | URL of the API: the domain's, or else the stage's invoke URL |
+| `http_api_endpoint`         | endpoint of the HTTP API kept by `http_api_enabled`          |
+| `url`                       | public URL, for people and the agents                        |
+| `agent_audience`            | audience the agents' `identity.audience` must equal          |
+| `oauth_callback_url`        | callback URL for the GitHub App                              |
+| `api_gateway_domain_target` | alias target of the custom domain's DNS record               |
+| `scheduler_schedule_arn`    | ARN of the tick schedule                                     |
 
 Every output is null when the module is disabled.
 
@@ -364,7 +392,7 @@ Every output is null when the module is disabled.
      | HTTPS                              | HTTPS, opened by the agent
      v                                    v
 +----+------------------------------------+----+
-|  API Gateway HTTP API, $default route        |
+|  API Gateway REST API, every path            |
 +----------------------+-----------------------+
                        |
                        v               {"sealer": "tick"}
@@ -384,6 +412,42 @@ per env        registries in the env's account)
 Set `app_version` to a newer release; the next apply deploys it. Read the
 release notes of every version you cross, and upgrade the control plane
 before the agents, within one minor version. Keep each env's table.
+
+### From the HTTP API to the REST API
+
+Earlier versions served the control plane from an API Gateway HTTP API, whose
+only TLS policy has no post-quantum key exchange. This version serves it from
+a REST API instead, whose events (payload format 1.0) only app releases v0.21.0
+and later accept: set `app_version` to one. Before applying, give the
+region's API Gateway account its CloudWatch Logs role if it has none (see
+[Requirements](#requirements)).
+
+**With a custom domain**, the URL stays the same, but the HTTP API's domain
+must be deleted before the REST API's can take its name. A single apply can
+fail, creating the new domain before the old one is gone, so apply twice.
+Requests fail between the two applies, until the new domain answers and DNS
+moves to it. Expect about 15 minutes: the new domain alone takes about 10 to
+become available:
+
+1. Delete only the old domain and its mapping, here for a module named
+   `sealer`:
+
+   ```sh
+   terraform apply \
+     -target='module.sealer.aws_apigatewayv2_api_mapping.this' \
+     -target='module.sealer.aws_apigatewayv2_domain_name.this'
+   ```
+
+2. Apply fully. This creates the REST API with its domain, points the Route 53
+   record at it, and deletes the HTTP API. Without `route53_zone_id`, point
+   your record at the new `api_gateway_domain_target`.
+
+**Without a custom domain**, the URL changes to the stage's invoke URL (see
+[URL and TLS](#url-and-tls)), and the public URL, the agents' audience, and
+the OAuth callback with it. To move without downtime, set `http_api_enabled`
+to keep the HTTP API, and `control_plane_config.public_url` and
+`agent_audience` to its endpoint, the `http_api_endpoint` output. Then move
+people and agents to a domain or a proxy, and remove all three.
 
 ## License
 

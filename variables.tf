@@ -270,7 +270,7 @@ variable "ssm_parameter_arns" {
 variable "app_version" {
   description = "Release of k8s-sealed-secrets-sealer to deploy."
   type        = string
-  default     = "v0.11.0"
+  default     = "v0.21.0"
 
   validation {
     condition     = can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", var.app_version))
@@ -357,18 +357,36 @@ variable "vpc_config" {
 # ============================================================= api gateway ===
 
 variable "api_gateway_config" {
-  description = "`throttling_burst_limit` and `throttling_rate_limit` of the HTTP API."
+  description = "`throttling_burst_limit` and `throttling_rate_limit` of the API, and the TLS `security_policy` and `endpoint_access_mode` of the REST API and its custom domain. The default policy negotiates post-quantum key exchange; the access mode applies only to `SecurityPolicy_*` policies."
   type = object({
     throttling_burst_limit = optional(number, 100)
     throttling_rate_limit  = optional(number, 50)
+    security_policy        = optional(string, "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09")
+    endpoint_access_mode   = optional(string, "BASIC")
   })
   default = {}
+
+  validation {
+    condition     = can(regex("^(TLS_1_0|TLS_1_2|SecurityPolicy_[A-Za-z0-9_]+)$", var.api_gateway_config.security_policy))
+    error_message = "api_gateway_config.security_policy must be an API Gateway security policy, such as SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09."
+  }
+
+  validation {
+    condition     = contains(["BASIC", "STRICT"], var.api_gateway_config.endpoint_access_mode)
+    error_message = "api_gateway_config.endpoint_access_mode must be BASIC or STRICT."
+  }
+}
+
+variable "http_api_enabled" {
+  description = "Keep the HTTP API of earlier versions, without its custom domain, beside the REST API while agents and people move to the REST API's URL. Turn it off once they have."
+  type        = bool
+  default     = false
 }
 
 # ----------------------------------------------------------- custom domain ---
 
 variable "domain_config" {
-  description = "A custom domain: `domain_name`, an ACM `certificate_arn` in this region, and optionally a `route53_zone_id` for its record."
+  description = "A custom domain for the REST API: `domain_name`, an ACM `certificate_arn` in this region, and optionally a `route53_zone_id` for its record. With a domain, the API's execute-api endpoint is off."
   type = object({
     enabled         = optional(bool, false)
     domain_name     = optional(string, "")

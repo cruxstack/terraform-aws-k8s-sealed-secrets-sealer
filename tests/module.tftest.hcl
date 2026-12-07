@@ -45,10 +45,27 @@ mock_provider "aws" {
       arn = "arn:aws:logs:us-east-2:111111111111:log-group:mock"
     }
   }
+  mock_resource "aws_api_gateway_rest_api" {
+    defaults = {
+      id            = "abc123"
+      execution_arn = "arn:aws:execute-api:us-east-2:111111111111:abc123"
+    }
+  }
+  mock_resource "aws_api_gateway_stage" {
+    defaults = {
+      invoke_url = "https://abc123.execute-api.us-east-2.amazonaws.com/default"
+    }
+  }
+  mock_resource "aws_api_gateway_domain_name" {
+    defaults = {
+      regional_domain_name = "d-abc123.execute-api.us-east-2.amazonaws.com"
+      regional_zone_id     = "ZOJJZC49E0EPZ"
+    }
+  }
   mock_resource "aws_apigatewayv2_api" {
     defaults = {
-      api_endpoint  = "https://abc123.execute-api.us-east-2.amazonaws.com"
-      execution_arn = "arn:aws:execute-api:us-east-2:111111111111:abc123"
+      api_endpoint  = "https://def456.execute-api.us-east-2.amazonaws.com"
+      execution_arn = "arn:aws:execute-api:us-east-2:111111111111:def456"
     }
   }
   mock_resource "aws_lambda_function" {
@@ -131,10 +148,10 @@ run "defaults" {
       buildkit_artifact.app[0].target == "package",
       buildkit_artifact.app[0].artifact_src_path == "/tmp/package.zip",
       buildkit_artifact.app[0].artifact_dst_path == "./dist/sealer/package.zip",
-      buildkit_artifact.app[0].build_args == tomap({ APP_VERSION = "v0.11.0", APP_REPO = "cruxstack/k8s-sealed-secrets-sealer", GOARCH = "arm64" }),
+      buildkit_artifact.app[0].build_args == tomap({ APP_VERSION = "v0.21.0", APP_REPO = "cruxstack/k8s-sealed-secrets-sealer", GOARCH = "arm64" }),
       buildkit_artifact.app[0].triggers == tomap({
         context          = "sha256:context"
-        app_version      = "v0.11.0"
+        app_version      = "v0.21.0"
         app_repo         = "cruxstack/k8s-sealed-secrets-sealer"
         goarch           = "arm64"
         force_rebuild_id = ""
@@ -147,7 +164,7 @@ run "defaults" {
     condition = aws_lambda_function.this[0].environment[0].variables == tomap({
       APP_LOG_LEVEL                  = "info"
       APP_LOG_FORMAT                 = "json"
-      APP_PUBLIC_URL                 = "https://abc123.execute-api.us-east-2.amazonaws.com"
+      APP_PUBLIC_URL                 = "https://abc123.execute-api.us-east-2.amazonaws.com/default"
       APP_GITHUB_ORG                 = "acme"
       APP_GITHUB_APP_ID              = "123456"
       APP_GITHUB_OAUTH_CLIENT_ID     = "Iv23liexample"
@@ -211,16 +228,88 @@ run "defaults" {
 
   assert {
     condition = alltrue([
-      aws_apigatewayv2_stage.this[0].name == "$default",
-      aws_apigatewayv2_stage.this[0].auto_deploy,
-      aws_apigatewayv2_stage.this[0].default_route_settings[0].throttling_burst_limit == 100,
-      aws_apigatewayv2_stage.this[0].default_route_settings[0].throttling_rate_limit == 50,
-      aws_apigatewayv2_route.default[0].route_key == "$default",
-      aws_apigatewayv2_integration.this[0].payload_format_version == "2.0",
-      aws_apigatewayv2_integration.this[0].timeout_milliseconds == 30000,
-      length(aws_apigatewayv2_domain_name.this) == 0,
+      aws_api_gateway_rest_api.this[0].name == "sealer",
+      aws_api_gateway_rest_api.this[0].endpoint_configuration[0].types == tolist(["REGIONAL"]),
+      aws_api_gateway_rest_api.this[0].binary_media_types == tolist(["*/*"]),
+      aws_api_gateway_rest_api.this[0].security_policy == "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09",
+      aws_api_gateway_rest_api.this[0].endpoint_access_mode == "BASIC",
+      !aws_api_gateway_rest_api.this[0].disable_execute_api_endpoint,
     ])
-    error_message = "every path should reach the function through the $default route and stage"
+    error_message = "the api should be a regional rest api with the post-quantum tls policy, binary bodies and its own endpoint"
+  }
+
+  # $default becomes any method on / and on /{proxy+}, both to the function
+  assert {
+    condition = jsondecode(aws_api_gateway_rest_api.this[0].body).paths == {
+      "/" = {
+        "x-amazon-apigateway-any-method" = {
+          "x-amazon-apigateway-integration" = {
+            type                 = "aws_proxy"
+            httpMethod           = "POST"
+            uri                  = "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-2:111111111111:function:sealer/invocations"
+            payloadFormatVersion = "1.0"
+          }
+        }
+      }
+      "/{proxy+}" = {
+        "x-amazon-apigateway-any-method" = {
+          parameters = [{ name = "proxy", in = "path", required = true, schema = { type = "string" } }]
+          "x-amazon-apigateway-integration" = {
+            type                 = "aws_proxy"
+            httpMethod           = "POST"
+            uri                  = "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-2:111111111111:function:sealer/invocations"
+            payloadFormatVersion = "1.0"
+          }
+        }
+      }
+    }
+    error_message = "every path and method should reach the function through a payload format 1.0 proxy integration"
+  }
+
+  assert {
+    condition = alltrue([
+      jsondecode(aws_api_gateway_rest_api.this[0].body).openapi == "3.0.1",
+      aws_api_gateway_deployment.this[0].triggers["redeployment"] == sha1(aws_api_gateway_rest_api.this[0].body),
+      aws_api_gateway_stage.this[0].stage_name == "default",
+      aws_api_gateway_stage.this[0].access_log_settings[0].destination_arn == "arn:aws:logs:us-east-2:111111111111:log-group:mock",
+      jsondecode(aws_api_gateway_stage.this[0].access_log_settings[0].format) == {
+        requestId         = "$context.requestId"
+        ip                = "$context.identity.sourceIp"
+        requestTime       = "$context.requestTime"
+        httpMethod        = "$context.httpMethod"
+        path              = "$context.path"
+        routeKey          = "$context.resourcePath"
+        status            = "$context.status"
+        protocol          = "$context.protocol"
+        userAgent         = "$context.identity.userAgent"
+        responseLength    = "$context.responseLength"
+        integrationStatus = "$context.integration.status"
+        integrationError  = "$context.integration.error"
+        integrationTime   = "$context.integration.latency"
+      },
+      aws_api_gateway_method_settings.this[0].method_path == "*/*",
+      aws_api_gateway_method_settings.this[0].settings[0].throttling_burst_limit == 100,
+      aws_api_gateway_method_settings.this[0].settings[0].throttling_rate_limit == 50,
+      !aws_api_gateway_method_settings.this[0].settings[0].metrics_enabled,
+      aws_api_gateway_method_settings.this[0].settings[0].logging_level == "OFF",
+      aws_lambda_permission.rest_api[0].principal == "apigateway.amazonaws.com",
+      aws_lambda_permission.rest_api[0].source_arn == "arn:aws:execute-api:us-east-2:111111111111:abc123/*",
+    ])
+    error_message = "a change to the api should redeploy the default stage, which logs access and throttles every method"
+  }
+
+  assert {
+    condition = alltrue([
+      length(aws_api_gateway_domain_name.this) == 0,
+      length(aws_api_gateway_base_path_mapping.this) == 0,
+      length(aws_route53_record.this) == 0,
+      length(aws_apigatewayv2_api.this) == 0,
+      length(aws_apigatewayv2_stage.this) == 0,
+      length(aws_apigatewayv2_route.default) == 0,
+      length(aws_apigatewayv2_integration.this) == 0,
+      length(aws_lambda_permission.api_gateway) == 0,
+    ])
+    error_message = "without a domain or the http api there should be neither"
   }
 
   assert {
@@ -240,16 +329,19 @@ run "defaults" {
 
   assert {
     condition = alltrue([
-      output.url == "https://abc123.execute-api.us-east-2.amazonaws.com",
-      output.agent_audience == "https://abc123.execute-api.us-east-2.amazonaws.com",
-      output.oauth_callback_url == "https://abc123.execute-api.us-east-2.amazonaws.com/api/v1/auth/callback",
+      output.url == "https://abc123.execute-api.us-east-2.amazonaws.com/default",
+      output.agent_audience == "https://abc123.execute-api.us-east-2.amazonaws.com/default",
+      output.oauth_callback_url == "https://abc123.execute-api.us-east-2.amazonaws.com/default/api/v1/auth/callback",
+      output.api_gateway_id == "abc123",
+      output.api_gateway_endpoint == "https://abc123.execute-api.us-east-2.amazonaws.com/default",
+      output.http_api_endpoint == null,
       output.dynamodb_tables.prod == { name = "sealer-prod", arn = "arn:aws:dynamodb:us-east-2:111111111111:table/sealer-prod" },
       output.dynamodb_kms_key_arn == "arn:aws:kms:us-east-2:111111111111:key/table-key",
       output.scheduler_schedule_arn == "arn:aws:scheduler:us-east-2:111111111111:schedule/default/sealer-tick",
       output.lambda_role_arn == "arn:aws:iam::111111111111:role/mock",
       output.api_gateway_domain_target == null,
     ])
-    error_message = "the outputs should name the API's url and callback, the table and the schedule"
+    error_message = "the outputs should name the stage's url and callback, the table and the schedule"
   }
 }
 
@@ -720,20 +812,27 @@ run "domain_route53" {
 
   assert {
     condition = alltrue([
-      aws_apigatewayv2_domain_name.this[0].domain_name == "sealer.example.com",
-      aws_apigatewayv2_domain_name.this[0].domain_name_configuration[0].certificate_arn == "arn:aws:acm:us-east-2:111111111111:certificate/abc",
-      aws_apigatewayv2_domain_name.this[0].domain_name_configuration[0].endpoint_type == "REGIONAL",
-      aws_apigatewayv2_domain_name.this[0].domain_name_configuration[0].security_policy == "TLS_1_2",
-      length(aws_apigatewayv2_api_mapping.this) == 1,
+      aws_api_gateway_domain_name.this[0].domain_name == "sealer.example.com",
+      aws_api_gateway_domain_name.this[0].regional_certificate_arn == "arn:aws:acm:us-east-2:111111111111:certificate/abc",
+      aws_api_gateway_domain_name.this[0].endpoint_configuration[0].types == tolist(["REGIONAL"]),
+      aws_api_gateway_domain_name.this[0].security_policy == "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09",
+      aws_api_gateway_domain_name.this[0].endpoint_access_mode == "BASIC",
+      aws_api_gateway_base_path_mapping.this[0].api_id == "abc123",
+      aws_api_gateway_base_path_mapping.this[0].stage_name == "default",
+      aws_api_gateway_base_path_mapping.this[0].base_path == null,
+      aws_api_gateway_rest_api.this[0].disable_execute_api_endpoint,
       aws_route53_record.this[0].zone_id == "Z0123456789",
       aws_route53_record.this[0].name == "sealer.example.com",
       aws_route53_record.this[0].type == "A",
+      aws_route53_record.this[0].alias[0].name == "d-abc123.execute-api.us-east-2.amazonaws.com",
+      aws_route53_record.this[0].alias[0].zone_id == "ZOJJZC49E0EPZ",
       aws_lambda_function.this[0].environment[0].variables["APP_PUBLIC_URL"] == "https://sealer.example.com",
       output.url == "https://sealer.example.com",
       output.agent_audience == "https://sealer.example.com",
       output.oauth_callback_url == "https://sealer.example.com/api/v1/auth/callback",
+      output.api_gateway_endpoint == "https://sealer.example.com",
     ])
-    error_message = "the custom domain should map to the stage, get its alias record, and be the public url"
+    error_message = "the custom domain should map to the stage with the post-quantum policy, get its alias record, be the public url, and turn the execute-api endpoint off"
   }
 }
 
@@ -750,11 +849,101 @@ run "domain_only" {
 
   assert {
     condition = alltrue([
-      length(aws_apigatewayv2_api_mapping.this) == 1,
+      length(aws_api_gateway_base_path_mapping.this) == 1,
       length(aws_route53_record.this) == 0,
-      output.api_gateway_domain_target != null,
+      output.api_gateway_domain_target == {
+        domain_name    = "d-abc123.execute-api.us-east-2.amazonaws.com"
+        hosted_zone_id = "ZOJJZC49E0EPZ"
+      },
     ])
     error_message = "without a zone, the domain should be mapped and its alias target output, with no record"
+  }
+}
+
+run "http_api_kept" {
+  command = plan
+
+  variables {
+    http_api_enabled = true
+    domain_config = {
+      enabled         = true
+      domain_name     = "sealer.example.com"
+      certificate_arn = "arn:aws:acm:us-east-2:111111111111:certificate/abc"
+      route53_zone_id = "Z0123456789"
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      aws_apigatewayv2_api.this[0].protocol_type == "HTTP",
+      aws_apigatewayv2_stage.this[0].name == "$default",
+      aws_apigatewayv2_stage.this[0].auto_deploy,
+      aws_apigatewayv2_stage.this[0].default_route_settings[0].throttling_burst_limit == 100,
+      aws_apigatewayv2_stage.this[0].default_route_settings[0].throttling_rate_limit == 50,
+      aws_apigatewayv2_route.default[0].route_key == "$default",
+      aws_apigatewayv2_integration.this[0].payload_format_version == "2.0",
+      aws_apigatewayv2_integration.this[0].timeout_milliseconds == 30000,
+      aws_lambda_permission.api_gateway[0].statement_id == "AllowExecutionFromAPIGateway",
+      aws_lambda_permission.api_gateway[0].source_arn == "arn:aws:execute-api:us-east-2:111111111111:def456/*/*",
+      output.http_api_endpoint == "https://def456.execute-api.us-east-2.amazonaws.com",
+    ])
+    error_message = "the http api should stay as it was, at its own endpoint"
+  }
+
+  assert {
+    condition = alltrue([
+      length(aws_api_gateway_rest_api.this) == 1,
+      aws_route53_record.this[0].alias[0].name == "d-abc123.execute-api.us-east-2.amazonaws.com",
+      aws_lambda_function.this[0].environment[0].variables["APP_PUBLIC_URL"] == "https://sealer.example.com",
+      output.url == "https://sealer.example.com",
+      output.api_gateway_endpoint == "https://sealer.example.com",
+    ])
+    error_message = "the domain and the public url should be the rest api's"
+  }
+}
+
+run "tls_strict" {
+  command = plan
+
+  variables {
+    api_gateway_config = { endpoint_access_mode = "STRICT" }
+    domain_config = {
+      enabled         = true
+      domain_name     = "sealer.example.com"
+      certificate_arn = "arn:aws:acm:us-east-2:111111111111:certificate/abc"
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      aws_api_gateway_rest_api.this[0].endpoint_access_mode == "STRICT",
+      aws_api_gateway_domain_name.this[0].endpoint_access_mode == "STRICT",
+      aws_api_gateway_domain_name.this[0].security_policy == "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09",
+    ])
+    error_message = "the access mode should reach the api and its domain"
+  }
+}
+
+run "tls_legacy_policy" {
+  command = plan
+
+  variables {
+    api_gateway_config = { security_policy = "TLS_1_2" }
+    domain_config = {
+      enabled         = true
+      domain_name     = "sealer.example.com"
+      certificate_arn = "arn:aws:acm:us-east-2:111111111111:certificate/abc"
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      aws_api_gateway_rest_api.this[0].security_policy == "TLS_1_2",
+      aws_api_gateway_rest_api.this[0].endpoint_access_mode == null,
+      aws_api_gateway_domain_name.this[0].security_policy == "TLS_1_2",
+      aws_api_gateway_domain_name.this[0].endpoint_access_mode == null,
+    ])
+    error_message = "a legacy policy should go without an access mode"
   }
 }
 
@@ -865,7 +1054,8 @@ run "settings" {
       aws_lambda_function.this[0].reserved_concurrent_executions == 20,
       aws_cloudwatch_log_group.lambda[0].retention_in_days == 90,
       aws_cloudwatch_log_group.api_gateway[0].retention_in_days == 90,
-      aws_apigatewayv2_stage.this[0].default_route_settings[0].throttling_rate_limit == 10,
+      aws_api_gateway_method_settings.this[0].settings[0].throttling_burst_limit == 20,
+      aws_api_gateway_method_settings.this[0].settings[0].throttling_rate_limit == 10,
     ])
     error_message = "x86_64 should run the amd64 zip of the given release, with the given sizes and limits"
   }
@@ -959,8 +1149,14 @@ run "disabled" {
       length(aws_ssm_parameter.registry) == 0,
       length(aws_ssm_parameter.envs) == 0,
       length(random_password.secret) == 0,
+      length(aws_api_gateway_rest_api.this) == 0,
+      length(aws_api_gateway_deployment.this) == 0,
+      length(aws_api_gateway_stage.this) == 0,
+      length(aws_api_gateway_method_settings.this) == 0,
+      length(aws_lambda_permission.rest_api) == 0,
       length(aws_apigatewayv2_api.this) == 0,
       length(aws_cloudwatch_log_group.lambda) == 0,
+      length(aws_cloudwatch_log_group.api_gateway) == 0,
       length(aws_scheduler_schedule.tick) == 0,
       length(aws_iam_role.scheduler) == 0,
     ])
@@ -978,6 +1174,8 @@ run "disabled" {
       output.lambda_function_arn == null,
       output.lambda_role_arn == null,
       output.api_gateway_id == null,
+      output.api_gateway_endpoint == null,
+      output.http_api_endpoint == null,
       output.api_gateway_domain_target == null,
       output.scheduler_schedule_arn == null,
     ])

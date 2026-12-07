@@ -75,12 +75,17 @@ output "lambda_role_name" {
 # ============================================================= api gateway ===
 
 output "api_gateway_id" {
-  description = "ID of the HTTP API"
-  value       = try(aws_apigatewayv2_api.this[0].id, null)
+  description = "ID of the REST API"
+  value       = try(aws_api_gateway_rest_api.this[0].id, null)
 }
 
 output "api_gateway_endpoint" {
-  description = "Default endpoint of the HTTP API"
+  description = "URL of the REST API: the custom domain's, or else its stage's invoke URL"
+  value       = local.enabled ? local.api_url : null
+}
+
+output "http_api_endpoint" {
+  description = "Endpoint of the HTTP API kept by `http_api_enabled`"
   value       = try(aws_apigatewayv2_api.this[0].api_endpoint, null)
 }
 
@@ -104,8 +109,8 @@ output "oauth_callback_url" {
 output "api_gateway_domain_target" {
   description = "Alias target of the custom domain's DNS record"
   value = local.domain_enabled ? {
-    domain_name    = aws_apigatewayv2_domain_name.this[0].domain_name_configuration[0].target_domain_name
-    hosted_zone_id = aws_apigatewayv2_domain_name.this[0].domain_name_configuration[0].hosted_zone_id
+    domain_name    = aws_api_gateway_domain_name.this[0].regional_domain_name
+    hosted_zone_id = aws_api_gateway_domain_name.this[0].regional_zone_id
   } : null
 }
 
