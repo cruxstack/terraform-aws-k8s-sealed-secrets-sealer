@@ -148,10 +148,10 @@ run "defaults" {
       buildkit_artifact.app[0].target == "package",
       buildkit_artifact.app[0].artifact_src_path == "/tmp/package.zip",
       buildkit_artifact.app[0].artifact_dst_path == "./dist/sealer/package.zip",
-      buildkit_artifact.app[0].build_args == tomap({ APP_VERSION = "v0.11.0", APP_REPO = "cruxstack/k8s-sealed-secrets-sealer", GOARCH = "arm64" }),
+      buildkit_artifact.app[0].build_args == tomap({ APP_VERSION = "v0.21.0", APP_REPO = "cruxstack/k8s-sealed-secrets-sealer", GOARCH = "arm64" }),
       buildkit_artifact.app[0].triggers == tomap({
         context          = "sha256:context"
-        app_version      = "v0.11.0"
+        app_version      = "v0.21.0"
         app_repo         = "cruxstack/k8s-sealed-secrets-sealer"
         goarch           = "arm64"
         force_rebuild_id = ""

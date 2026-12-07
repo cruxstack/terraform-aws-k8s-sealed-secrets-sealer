@@ -317,7 +317,7 @@ for more details on these variables.
 | `admin_token_config`           | `enabled`, `token`, `env_tokens`; generated when empty                                                            | `object`       | `{}`                                    | no       |
 | `ssm_config`                   | `parameter_prefix` (default `/<id>/`), `kms_key_arn`                                                              | `object`       | `{}`                                    | no       |
 | `ssm_parameter_arns`           | other parameter ARNs the function may read                                                                        | `list(string)` | `[]`                                    | no       |
-| `app_version`                  | release to deploy                                                                                                 | `string`       | `"v0.11.0"`                             | no       |
+| `app_version`                  | release to deploy                                                                                                 | `string`       | `"v0.21.0"`                             | no       |
 | `app_repo`                     | repository of the release, for forks                                                                              | `string`       | `"cruxstack/k8s-sealed-secrets-sealer"` | no       |
 | `app_force_rebuild_id`         | change to download the release again                                                                              | `string`       | `""`                                    | no       |
 | `log_level`                    | `debug`, `info`, `warn`, or `error`                                                                               | `string`       | `"info"`                                | no       |
@@ -417,8 +417,8 @@ before the agents, within one minor version. Keep each env's table.
 
 Earlier versions served the control plane from an API Gateway HTTP API, whose
 only TLS policy has no post-quantum key exchange. This version serves it from
-a REST API instead, whose events (payload format 1.0) only app releases newer
-than v0.20.0 accept: set `app_version` to one. Before applying, give the
+a REST API instead, whose events (payload format 1.0) only app releases v0.21.0
+and later accept: set `app_version` to one. Before applying, give the
 region's API Gateway account its CloudWatch Logs role if it has none (see
 [Requirements](#requirements)).
 
@@ -426,7 +426,8 @@ region's API Gateway account its CloudWatch Logs role if it has none (see
 must be deleted before the REST API's can take its name. A single apply can
 fail, creating the new domain before the old one is gone, so apply twice.
 Requests fail between the two applies, until the new domain answers and DNS
-moves to it, usually a few minutes:
+moves to it. Expect about 15 minutes: the new domain alone takes about 10 to
+become available:
 
 1. Delete only the old domain and its mapping, here for a module named
    `sealer`:

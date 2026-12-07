@@ -270,7 +270,7 @@ variable "ssm_parameter_arns" {
 variable "app_version" {
   description = "Release of k8s-sealed-secrets-sealer to deploy."
   type        = string
-  default     = "v0.11.0"
+  default     = "v0.21.0"
 
   validation {
     condition     = can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", var.app_version))
