@@ -5,7 +5,7 @@
 
 # ----------------------------------------------------------------- download ---
 
-FROM alpine:3.24 AS download
+FROM alpine:3.25 AS download
 
 # a release tag of k8s-sealed-secrets-sealer, and the repository it is
 # released from (owner/name, for forks)
